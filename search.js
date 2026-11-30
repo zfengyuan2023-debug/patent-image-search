@@ -1,6 +1,15 @@
-/* Browser-side ranking for the int8 catalog produced by tools/export_pages_index.py.
-   One query vector, cosine via dequantized dots. Same record keeps its best image.
-   This file does not embed a photo and does not invent rows. */
+/* Browser-side ranking for the catalog produced by tools/export_pages_index.py.
+   Cosine via dequantized dots. Same record keeps its best image.
+   Several query channels are fused here; this file does not embed a photo
+   and does not invent rows.
+
+   Original and line-art are fused per query image as
+   max(channel) + 0.08 * min(channel). A weak channel must not cancel a
+   strong one the way a mean would. The small min term only lifts a near
+   tie when both representations agree.
+   Several query images then take the max of those image scores. One
+   matching view should identify a design; averaging would bury it when
+   the catalog has only one of the views. */
 (function (root, factory) {
   const api = factory();
   if (typeof module === "object" && module.exports) module.exports = api;
@@ -70,43 +79,211 @@
     }
   }
 
+  const CHANNEL_AGREE = 0.08;
+  const SUBCLASS_BOOST = 0.045;
+  const CLASS_BOOST = 0.02;
+  const KEYWORD_BOOST = 0.03;
+  const NEIGHBOR_POOL = 24;
+
+  function isVector(value, dim) {
+    return !!value && typeof value.length === "number" && value.length === dim &&
+      typeof value[0] === "number";
+  }
+
+  function vectorsInGroup(group, dim) {
+    if (isVector(group, dim)) return [group];
+    if (!group || typeof group.length !== "number" || !group.length) {
+      throw new Error("catalog and query are required");
+    }
+    const vecs = [];
+    for (let i = 0; i < group.length; i++) {
+      if (!isVector(group[i], dim)) throw new Error("query length does not match dim");
+      vecs.push(group[i]);
+    }
+    return vecs;
+  }
+
+  function queryGroupsOf(opts, dim) {
+    if (opts.queryGroups && opts.queryGroups.length) {
+      const groups = [];
+      for (let g = 0; g < opts.queryGroups.length; g++) groups.push(vectorsInGroup(opts.queryGroups[g], dim));
+      return groups;
+    }
+    if (!opts.query) throw new Error("catalog and query are required");
+    if (!isVector(opts.query, dim)) throw new Error("query length does not match dim");
+    return [[opts.query]];
+  }
+
+  function fuseGroup(dots, start, count) {
+    let hi = -Infinity;
+    let lo = Infinity;
+    for (let j = 0; j < count; j++) {
+      const s = dots[start + j];
+      if (s > hi) hi = s;
+      if (s < lo) lo = s;
+    }
+    if (count >= 2) return hi + CHANNEL_AGREE * lo;
+    return hi;
+  }
+
+  function keywordList(text) {
+    return String(text || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+  }
+
+  function titleHasAll(title, words) {
+    if (!words.length) return false;
+    const hay = String(title || "").toLowerCase();
+    for (let i = 0; i < words.length; i++) {
+      if (hay.indexOf(words[i]) < 0) return false;
+    }
+    return true;
+  }
+
+  function classParts(text) {
+    const s = String(text || "");
+    const parts = { sub: "", locarnoClass: "", us: "", family: "" };
+    const loc = s.match(/(\d{2})\.(\d{2})/);
+    if (loc) {
+      parts.sub = loc[1] + "." + loc[2];
+      parts.locarnoClass = loc[1];
+    }
+    const us = s.match(/\bD\s*(\d{1,2})\b/i);
+    if (us) parts.us = "D" + ("0" + us[1]).slice(-2);
+    parts.family = parts.locarnoClass || (parts.us ? parts.us.slice(1) : "");
+    return parts;
+  }
+
+  function dominantClasses(partsList) {
+    const subCount = new Map();
+    const familyCount = new Map();
+    let labeled = 0;
+    for (let i = 0; i < partsList.length; i++) {
+      const p = partsList[i];
+      if (!p.sub && !p.family) continue;
+      labeled += 1;
+      if (p.sub) subCount.set(p.sub, (subCount.get(p.sub) || 0) + 1);
+      if (p.family) familyCount.set(p.family, (familyCount.get(p.family) || 0) + 1);
+    }
+    function ranked(map) {
+      return Array.from(map.entries()).sort(function (a, b) {
+        if (b[1] !== a[1]) return b[1] - a[1];
+        return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0;
+      });
+    }
+    const subs = [];
+    const families = [];
+    const subRank = ranked(subCount);
+    for (let i = 0; i < subRank.length && subs.length < 2; i++) {
+      const n = subRank[i][1];
+      if (n >= 2 && n / Math.max(labeled, 1) >= 0.25) subs.push(subRank[i][0]);
+    }
+    const famRank = ranked(familyCount);
+    for (let i = 0; i < famRank.length && families.length < 2; i++) {
+      const n = famRank[i][1];
+      if (n >= 2 && n / Math.max(labeled, 1) >= 0.3) families.push(famRank[i][0]);
+    }
+    for (let i = 0; i < subs.length; i++) {
+      const fam = subs[i].slice(0, 2);
+      if (families.indexOf(fam) < 0) families.push(fam);
+    }
+    return { subs: subs, families: families };
+  }
+
+  function classBoostAmount(parts, dom) {
+    if (!dom) return 0;
+    if (parts.sub && dom.subs.indexOf(parts.sub) >= 0) return SUBCLASS_BOOST;
+    if (parts.family && dom.families.indexOf(parts.family) >= 0) return CLASS_BOOST;
+    return 0;
+  }
+
   function searchInt8(opts) {
     const data = opts.data;
     const dim = opts.dim | 0;
     const scale = opts.scale || 1;
     const dtype = opts.dtype || "int8";
     const records = opts.records;
-    const query = opts.query;
     const region = opts.region || "ALL";
     const classification = opts.classification || "";
     const withTotal = !!opts.withTotal;
     const topK = opts.topK || 24;
-    if (!data || !records || !query) throw new Error("catalog and query are required");
+    const keywords = keywordList(opts.keywords);
+    const keywordFilter = opts.keywordMode === "filter" && keywords.length > 0;
+    const softClass = opts.softClass !== false;
+    if (!data || !records) throw new Error("catalog and query are required");
     if (dim < 1) throw new Error("dim must be positive");
     if (dtype === "int8" && !(scale > 0)) throw new Error("scale must be positive");
     const n = records.length;
     const width = dtype === "float16" ? data.length / 2 : data.length;
     if (width !== n * dim) throw new Error("vector bytes do not match record count");
-    if (query.length !== dim) throw new Error("query length does not match dim");
+    const groups = queryGroupsOf(opts, dim);
+    const flat = [];
+    const groupSize = [];
+    for (let g = 0; g < groups.length; g++) {
+      groupSize.push(groups[g].length);
+      for (let j = 0; j < groups[g].length; j++) flat.push(groups[g][j]);
+    }
+    const nq = flat.length;
+    const dots = new Float64Array(nq);
     const scores = new Array(n);
     for (let i = 0; i < n; i++) {
-      let dot = 0;
+      dots.fill(0);
       const base = i * dim;
-      for (let d = 0; d < dim; d++) dot += valueAt(data, dtype, scale, base + d) * query[d];
-      scores[i] = dot;
+      for (let d = 0; d < dim; d++) {
+        const v = valueAt(data, dtype, scale, base + d);
+        for (let q = 0; q < nq; q++) dots[q] += v * flat[q][d];
+      }
+      let visual = -Infinity;
+      let cursor = 0;
+      for (let g = 0; g < groupSize.length; g++) {
+        const fused = fuseGroup(dots, cursor, groupSize[g]);
+        cursor += groupSize[g];
+        if (fused > visual) visual = fused;
+      }
+      scores[i] = visual;
     }
     const order = new Array(n);
     for (let i = 0; i < n; i++) order[i] = i;
     order.sort(function (a, b) { return scores[b] - scores[a]; });
+
+    function passes(rec) {
+      if (!rec || !rec.id) return false;
+      if (region !== "ALL" && rec.region !== region) return false;
+      if (classification && classToken(rec.classification) !== classification) return false;
+      if (keywordFilter && !titleHasAll(rec.title, keywords)) return false;
+      return true;
+    }
+
+    let dom = null;
+    if (softClass) {
+      const seenN = new Set();
+      const parts = [];
+      for (let k = 0; k < order.length && parts.length < NEIGHBOR_POOL; k++) {
+        const rec = records[order[k]];
+        if (!passes(rec) || seenN.has(rec.id)) continue;
+        seenN.add(rec.id);
+        parts.push(classParts(rec.classification));
+      }
+      dom = dominantClasses(parts);
+    }
+    const keywordBoost = !keywordFilter && keywords.length > 0;
+    if (softClass || keywordBoost) {
+      const rankScores = new Array(n);
+      for (let i = 0; i < n; i++) {
+        let s = scores[i];
+        if (softClass) s += classBoostAmount(classParts(records[i].classification), dom);
+        if (keywordBoost && titleHasAll(records[i].title, keywords)) s += KEYWORD_BOOST;
+        rankScores[i] = s;
+      }
+      order.sort(function (a, b) { return rankScores[b] - rankScores[a]; });
+    }
+
     const best = new Map();
     const seen = new Set();
     let total = 0;
     for (let k = 0; k < order.length; k++) {
       const i = order[k];
       const rec = records[i];
-      if (region !== "ALL" && rec.region !== region) continue;
-      if (classification && classToken(rec.classification) !== classification) continue;
-      if (!rec.id) continue;
+      if (!passes(rec)) continue;
       if (seen.has(rec.id)) {
         const existing = best.get(rec.id);
         if (existing) mergeRow(existing, rec);
@@ -288,6 +465,42 @@
     return "";
   }
 
+  const DATE_LABELS = {
+    filing: "申请日",
+    registration: "注册日",
+    publication: "公告日",
+  };
+
+  function isoDay(value) {
+    const m = String(value == null ? "" : value).match(/(\d{4}-\d{2}-\d{2})/);
+    return m ? m[1] : "";
+  }
+
+  function recordDate(row, kind) {
+    if (!row) return "";
+    if (kind === "registration") return isoDay(row.date);
+    if (kind === "publication") return isoDay(row.publications);
+    return isoDay(filingDate(row));
+  }
+
+  function sortResultRows(rows, kind, direction) {
+    const desc = direction !== "asc";
+    const out = (rows || []).slice();
+    out.sort(function (a, b) {
+      const da = recordDate(a, kind);
+      const db = recordDate(b, kind);
+      if (!da && !db) return (Number(b.score) || 0) - (Number(a.score) || 0);
+      if (!da) return 1;
+      if (!db) return -1;
+      if (da !== db) {
+        if (da < db) return desc ? 1 : -1;
+        return desc ? -1 : 1;
+      }
+      return (Number(b.score) || 0) - (Number(a.score) || 0);
+    });
+    return out;
+  }
+
   function imageHtml(row, extraClass, srcOverride) {
     const src = srcOverride || displayImageUrl(row);
     const alt = rowCaption(row);
@@ -336,15 +549,19 @@
       escapeAttr(row.uspto_pdf) + '#toolbar=1" loading="lazy"></iframe></div>';
   }
 
-  function cardsHtml(results) {
+  function cardsHtml(results, opts) {
+    const kind = (opts && opts.dateKind) || "filing";
+    const label = DATE_LABELS[kind] || DATE_LABELS.filing;
     return results.map(function (r) {
       const score = typeof r.score === "number" ? r.score.toFixed(3) : "";
       const token = classToken(r.classification);
+      const shown = recordDate(r, kind);
       return '<article class="card" data-id="' + escapeAttr(r.id) +
         '" role="button" tabindex="0"><div class="im">' + imageHtml(r) +
         '</div><div class="bd"><div class="meta"><span class="pill">' + escapeAttr(r.region) +
         "</span><span class=\"num\">" + escapeAttr(r.number) + "</span></div>" +
         '<div class="score">相似度 ' + escapeAttr(score) + "</div>" +
+        '<div class="when">' + escapeAttr(label) + " " + escapeAttr(shown || "无日期") + "</div>" +
         (token ? '<div class="cls">' + escapeAttr(token) + "</div>" : "") +
         '<div class="title">' + escapeAttr(r.title) + "</div>" +
         '<div class="more">查看详情</div></div></article>';
@@ -541,5 +758,7 @@
     rowCaption: rowCaption,
     cropPixels: cropPixels,
     cropKey: cropKey,
+    recordDate: recordDate,
+    sortResultRows: sortResultRows,
   };
 });
