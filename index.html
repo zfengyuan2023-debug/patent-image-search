@@ -84,11 +84,19 @@ if ("serviceWorker" in navigator) {
 </div>
 
 <div id="lightbox" class="lightbox" hidden role="dialog" aria-modal="true" aria-label="查看大图">
-  <button type="button" class="lightbox-close" id="lightbox-close">关闭</button>
-  <figure class="lightbox-figure">
-    <img id="lightbox-img" alt="">
-    <figcaption id="lightbox-caption"></figcaption>
-  </figure>
+  <div class="lightbox-toolbar">
+    <button type="button" id="lightbox-zoom-out" aria-label="缩小">缩小</button>
+    <button type="button" id="lightbox-zoom-in" aria-label="放大">放大</button>
+    <button type="button" id="lightbox-zoom-reset" aria-label="复位">复位</button>
+    <span class="lightbox-zoom-label" id="lightbox-zoom-label">100%</span>
+    <button type="button" class="lightbox-close" id="lightbox-close">关闭</button>
+  </div>
+  <div class="lightbox-stage" id="lightbox-stage">
+    <figure class="lightbox-figure">
+      <img id="lightbox-img" alt="">
+      <figcaption id="lightbox-caption"></figcaption>
+    </figure>
+  </div>
 </div>
 
 <script src="vendor/ort/ort.wasm.min.js"></script>
@@ -124,6 +132,17 @@ const preview = document.querySelector("#preview");
 const lightbox = document.querySelector("#lightbox");
 const lightboxImg = document.querySelector("#lightbox-img");
 const lightboxCaption = document.querySelector("#lightbox-caption");
+const lightboxStage = document.querySelector("#lightbox-stage");
+const lightboxZoomLabel = document.querySelector("#lightbox-zoom-label");
+// Allowlisted proxy base. Must end with a trailing slash. The page requests
+// `${OFFICIAL_DETAIL_PROXY}${encodeURIComponent(number)}`, e.g.
+// "https://euipo-design.netlify.app/euipo-design/" + "015158457-0001".
+// An empty value would skip the proxy and only try the official EUIPO URL
+// (CORS-blocked from GitHub Pages).
+const OFFICIAL_DETAIL_PROXY = "https://euipo-design.netlify.app/euipo-design/";
+let lightboxZoom = { scale: 1, x: 0, y: 0 };
+let lightboxPan = null;
+let lightboxPinch = null;
 
 function setBar(done, total) {
   const pct = total > 0 ? Math.min(100, Math.round(100 * done / total)) : 0;
@@ -333,6 +352,40 @@ function rowById(id) {
   return null;
 }
 
+function applyLightboxZoom() {
+  const z = lightboxZoom;
+  lightboxImg.style.transform = "translate(" + z.x + "px, " + z.y + "px) scale(" + z.scale + ")";
+  if (lightboxZoomLabel) lightboxZoomLabel.textContent = Math.round(z.scale * 100) + "%";
+  lightbox.classList.toggle("is-zoomed", z.scale > 1.01);
+}
+
+function resetLightboxZoom() {
+  lightboxZoom = { scale: 1, x: 0, y: 0 };
+  lightboxPan = null;
+  lightboxPinch = null;
+  lightboxImg.classList.remove("is-panning");
+  applyLightboxZoom();
+}
+
+function setLightboxZoom(scale, cx, cy) {
+  const prev = lightboxZoom.scale;
+  const next = Math.max(1, Math.min(8, scale));
+  if (next === 1) {
+    resetLightboxZoom();
+    return;
+  }
+  if (cx != null && cy != null && prev > 0) {
+    const rect = lightboxImg.getBoundingClientRect();
+    const ox = cx - (rect.left + rect.width / 2);
+    const oy = cy - (rect.top + rect.height / 2);
+    const ratio = next / prev;
+    lightboxZoom.x = ox - (ox - lightboxZoom.x) * ratio;
+    lightboxZoom.y = oy - (oy - lightboxZoom.y) * ratio;
+  }
+  lightboxZoom.scale = next;
+  applyLightboxZoom();
+}
+
 function openLightbox(src, caption, alt, fallback) {
   if (!src) return;
   lightboxImg.onerror = function () {
@@ -343,6 +396,7 @@ function openLightbox(src, caption, alt, fallback) {
   lightboxImg.alt = alt || caption || "查看大图";
   lightboxImg.src = src;
   lightboxCaption.textContent = caption || "";
+  resetLightboxZoom();
   lightbox.hidden = false;
   document.body.classList.add("lightbox-open");
   const closeBtn = document.querySelector("#lightbox-close");
@@ -355,6 +409,7 @@ function closeLightbox() {
   lightboxImg.onerror = null;
   lightboxImg.removeAttribute("src");
   lightboxCaption.textContent = "";
+  resetLightboxZoom();
   document.body.classList.remove("lightbox-open");
 }
 
@@ -363,11 +418,13 @@ function openQueryLightbox() {
   openLightbox(previewUrl, "查询图片", "查询图片");
 }
 
-function openRowLightbox(row) {
+function openRowLightbox(row, viewUrl) {
   if (!row) return;
-  const src = PatentSearch.lightboxImageUrl(row);
+  const views = PatentSearch.officialViews(row);
+  const src = viewUrl || (views[0] && views[0].url) || PatentSearch.lightboxImageUrl(row);
   const fallback = PatentSearch.displayImageUrl(row);
-  openLightbox(src, PatentSearch.rowCaption(row), PatentSearch.rowCaption(row), fallback !== src ? fallback : "");
+  const cap = PatentSearch.rowCaption(row);
+  openLightbox(src, cap, cap, fallback && fallback !== src ? fallback : "");
 }
 
 function escapeHtml(value) {
@@ -383,7 +440,7 @@ function queryCompareSrc() {
 function fillCompare(row) {
   const media = detailBody.querySelector(".detail-media");
   if (!media || !row) return;
-  const resultSrc = PatentSearch.displayImageUrl(row);
+  const resultSrc = PatentSearch.lightboxImageUrl(row) || PatentSearch.displayImageUrl(row);
   const qsrc = queryCompareSrc();
   if (!qsrc || !resultSrc) return;
   media.classList.add("is-compare");
@@ -400,7 +457,7 @@ function fillCompare(row) {
     "</div>";
 }
 
-function openDetail(row, card) {
+function renderDetail(row, card) {
   if (!row) return;
   grid.querySelectorAll(".card.is-on").forEach(function (el) { el.classList.remove("is-on"); });
   if (card) card.classList.add("is-on");
@@ -408,6 +465,34 @@ function openDetail(row, card) {
   fillCompare(row);
   detail.hidden = false;
   workspace.classList.add("has-detail");
+}
+
+async function enrichOfficial(row) {
+  if (!row || row.region !== "EU" || !row.number || row._officialTried) return;
+  if (PatentSearch.officialViews(row).length) return;
+  row._officialTried = true;
+  const urls = PatentSearch.officialDetailUrls(row.number, OFFICIAL_DETAIL_PROXY);
+  for (let i = 0; i < urls.length; i++) {
+    try {
+      const resp = await fetch(urls[i]);
+      if (!resp.ok) continue;
+      const payload = await resp.json();
+      PatentSearch.applyOfficialMetadata(row, payload);
+      PatentSearch.preserveOfficialImage(row);
+      const on = grid.querySelector(".card.is-on");
+      const openId = on ? on.getAttribute("data-id") : "";
+      if (String(openId) === String(row.id) && !detail.hidden) renderDetail(row, on);
+      return;
+    } catch (err) {
+      // Proxy may be unset; the direct official URL is CORS-blocked from GitHub Pages.
+    }
+  }
+}
+
+function openDetail(row, card) {
+  if (!row) return;
+  renderDetail(row, card);
+  enrichOfficial(row);
 }
 
 function revokeThumbUrls(rows) {
@@ -787,13 +872,97 @@ document.querySelector("#lightbox-close").onclick = function (ev) {
   ev.stopPropagation();
   closeLightbox();
 };
-lightbox.onclick = function (ev) {
-  if (ev.target === lightbox) closeLightbox();
+document.querySelector("#lightbox-zoom-in").onclick = function (ev) {
+  ev.stopPropagation();
+  setLightboxZoom(lightboxZoom.scale * 1.4);
 };
+document.querySelector("#lightbox-zoom-out").onclick = function (ev) {
+  ev.stopPropagation();
+  setLightboxZoom(lightboxZoom.scale / 1.4);
+};
+document.querySelector("#lightbox-zoom-reset").onclick = function (ev) {
+  ev.stopPropagation();
+  resetLightboxZoom();
+};
+lightboxStage.onclick = function (ev) {
+  if (ev.target === lightboxStage) closeLightbox();
+};
+lightboxImg.onclick = function (ev) {
+  ev.stopPropagation();
+  if (lightboxZoom.scale <= 1.01) setLightboxZoom(2, ev.clientX, ev.clientY);
+  else setLightboxZoom(lightboxZoom.scale * 1.4, ev.clientX, ev.clientY);
+};
+lightboxStage.addEventListener("wheel", function (ev) {
+  if (lightbox.hidden) return;
+  ev.preventDefault();
+  const factor = ev.deltaY < 0 ? 1.2 : 1 / 1.2;
+  setLightboxZoom(lightboxZoom.scale * factor, ev.clientX, ev.clientY);
+}, { passive: false });
+lightboxStage.addEventListener("pointerdown", function (ev) {
+  if (lightbox.hidden) return;
+  if (ev.target !== lightboxImg && !lightboxImg.contains(ev.target)) return;
+  if (ev.pointerType === "touch" && ev.isPrimary === false) return;
+  ev.preventDefault();
+  lightboxPan = { id: ev.pointerId, x: ev.clientX, y: ev.clientY, ox: lightboxZoom.x, oy: lightboxZoom.y };
+  lightboxImg.setPointerCapture(ev.pointerId);
+  lightboxImg.classList.add("is-panning");
+});
+lightboxStage.addEventListener("pointermove", function (ev) {
+  if (lightboxPinch && lightboxPinch.ids.indexOf(ev.pointerId) >= 0) return;
+  if (!lightboxPan || ev.pointerId !== lightboxPan.id) return;
+  ev.preventDefault();
+  if (lightboxZoom.scale <= 1.01) return;
+  lightboxZoom.x = lightboxPan.ox + (ev.clientX - lightboxPan.x);
+  lightboxZoom.y = lightboxPan.oy + (ev.clientY - lightboxPan.y);
+  applyLightboxZoom();
+});
+function endLightboxPan(ev) {
+  if (lightboxPan && ev.pointerId === lightboxPan.id) {
+    lightboxPan = null;
+    lightboxImg.classList.remove("is-panning");
+  }
+}
+lightboxStage.addEventListener("pointerup", endLightboxPan);
+lightboxStage.addEventListener("pointercancel", endLightboxPan);
+lightboxStage.addEventListener("touchstart", function (ev) {
+  if (ev.touches.length === 2) {
+    ev.preventDefault();
+    const a = ev.touches[0], b = ev.touches[1];
+    const dx = a.clientX - b.clientX, dy = a.clientY - b.clientY;
+    lightboxPinch = {
+      dist: Math.hypot(dx, dy) || 1,
+      scale: lightboxZoom.scale,
+      cx: (a.clientX + b.clientX) / 2,
+      cy: (a.clientY + b.clientY) / 2,
+    };
+    lightboxPan = null;
+  }
+}, { passive: false });
+lightboxStage.addEventListener("touchmove", function (ev) {
+  if (!lightboxPinch || ev.touches.length < 2) return;
+  ev.preventDefault();
+  const a = ev.touches[0], b = ev.touches[1];
+  const dist = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) || 1;
+  const cx = (a.clientX + b.clientX) / 2, cy = (a.clientY + b.clientY) / 2;
+  setLightboxZoom(lightboxPinch.scale * (dist / lightboxPinch.dist), cx, cy);
+}, { passive: false });
+lightboxStage.addEventListener("touchend", function (ev) {
+  if (ev.touches.length < 2) lightboxPinch = null;
+});
 document.addEventListener("keydown", function (ev) {
-  if (ev.key === "Escape" && !lightbox.hidden) {
+  if (lightbox.hidden) return;
+  if (ev.key === "Escape") {
     ev.preventDefault();
     closeLightbox();
+  } else if (ev.key === "+" || ev.key === "=") {
+    ev.preventDefault();
+    setLightboxZoom(lightboxZoom.scale * 1.4);
+  } else if (ev.key === "-" || ev.key === "_") {
+    ev.preventDefault();
+    setLightboxZoom(lightboxZoom.scale / 1.4);
+  } else if (ev.key === "0") {
+    ev.preventDefault();
+    resetLightboxZoom();
   }
 });
 grid.onclick = function (ev) {
@@ -817,14 +986,19 @@ grid.onkeydown = function (ev) {
 };
 detailBody.onclick = function (ev) {
   if (ev.target.closest("a[href]")) return;
+  const on = grid.querySelector(".card.is-on");
+  const row = on ? rowById(on.getAttribute("data-id")) : lastRows[0];
+  const viewBtn = ev.target.closest(".gallery-view");
+  if (viewBtn) {
+    openRowLightbox(row, viewBtn.getAttribute("data-view-url"));
+    return;
+  }
   const col = ev.target.closest(".compare-col");
   if (col && col.getAttribute("data-kind") === "query") {
     openQueryLightbox();
     return;
   }
   if (ev.target.closest(".zoomable, .detail-media img, .compare-col")) {
-    const on = grid.querySelector(".card.is-on");
-    const row = on ? rowById(on.getAttribute("data-id")) : lastRows[0];
     openRowLightbox(row);
   }
 };
