@@ -90,7 +90,39 @@ a:hover { text-decoration: underline; }
 .steps li.is-on { color: var(--text); }
 .steps li.is-on::before { background: var(--pri); }
 
-.workspace[hidden], .boot[hidden], .empty[hidden], .detail[hidden], .lightbox[hidden] { display: none !important; }
+.workspace[hidden], .boot[hidden], .empty[hidden], .detail[hidden], .lightbox[hidden], .gate-error[hidden] { display: none !important; }
+
+.gate {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: grid;
+  place-items: center;
+  padding: 32px 16px;
+  background: var(--bg);
+}
+html.gate-open .gate { display: none !important; }
+html:not(.gate-open) body { overflow: hidden; }
+html:not(.gate-open) body > :not(#gate) { visibility: hidden; }
+.gate-card {
+  width: min(460px, 100%);
+  margin: 0;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: var(--shadow);
+  padding: 22px 22px 18px;
+}
+.gate-card h1 { margin: 0 0 16px; font-size: 18px; font-weight: 650; }
+.gate-card input {
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: #fff;
+  padding: 7px 8px;
+}
+.gate-card .primary { display: block; width: 100%; margin-top: 12px; }
+.gate-error { margin: 10px 0 0; color: #9f2d2d; }
 .workspace {
   display: grid;
   grid-template-columns: 320px minmax(0, 1fr);
@@ -189,7 +221,7 @@ a:hover { text-decoration: underline; }
 .primary:hover:not(:disabled) { background: var(--pri-dark); }
 .ghost:hover:not(:disabled) { border-color: var(--pri); color: var(--pri-dark); }
 button:disabled { opacity: 0.45; cursor: not-allowed; }
-button:focus-visible, select:focus-visible, .card:focus-visible, .lightbox-close:focus-visible {
+button:focus-visible, select:focus-visible, .card:focus-visible, .lightbox-close:focus-visible, .gate-card input:focus-visible {
   outline: 2px solid var(--pri);
   outline-offset: 2px;
 }
