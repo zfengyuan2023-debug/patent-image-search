@@ -19,7 +19,7 @@
     {
       "name": "records-0002.json",
       "file": "records-0002.json",
-      "bytes": 9856302
+      "bytes": 9885211
     },
     {
       "name": "shard-0000.bin",
@@ -34,7 +34,7 @@
     {
       "name": "shard-0002.bin",
       "file": "shard-0002.bin",
-      "bytes": 25749504
+      "bytes": 25825280
     },
     {
       "name": "thumbs-0000.bin",
@@ -44,10 +44,10 @@
     {
       "name": "thumbs-0001.bin",
       "file": "thumbs-0001.bin",
-      "bytes": 85826658
+      "bytes": 85898344
     }
   ],
-  "count": 209464,
+  "count": 209538,
   "dim": 512,
   "dtype": "float16"
 }
